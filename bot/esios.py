@@ -46,12 +46,12 @@ async def fetch_pvpc_prices(date: str) -> list[dict] | None:
         logger.critical("ESIOS_API_TOKEN not set")
         return None
 
-    # Construir fechas con offset Madrid para que la API devuelva
-    # exactamente las 24 horas del día local (00:00-23:59 hora española)
-    local_start = MADRID_TZ.localize(
-        datetime.strptime(date, "%Y-%m-%d").replace(hour=0, minute=0, second=0)
-    )
-    local_end = local_start.replace(hour=23, minute=59, second=59)
+    # Construir fechas con offset Madrid para que la API devuelva las horas del
+    # día local. Cada extremo con su propio desfase: el día del cambio de hora
+    # empieza en +01:00 y acaba en +02:00 (o al revés).
+    day = datetime.strptime(date, "%Y-%m-%d")
+    local_start = MADRID_TZ.localize(day)
+    local_end = MADRID_TZ.localize(day.replace(hour=23, minute=59, second=59))
 
     headers = {
         "x-api-key": token,
@@ -65,12 +65,12 @@ async def fetch_pvpc_prices(date: str) -> list[dict] | None:
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
                 async with session.get(ESIOS_BASE_URL, headers=headers, params=params) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        prices = _parse_esios_response(data)
-                        if is_placeholder_day(prices):
+                        prices = _parse_esios_response(data, date)
+                        if is_placeholder_day(prices) or len(prices) < 23:
                             # REE sirve las 24 horas a 0 cuando el día aún no
                             # está publicado: no cachear ni guardar, reintentar
                             # dentro de este ciclo y luego dejar que actúen los
@@ -98,7 +98,9 @@ async def fetch_pvpc_prices(date: str) -> list[dict] | None:
     return None
 
 
-def _parse_esios_response(data: dict) -> list[dict]:
+def _parse_esios_response(data: dict, date: str) -> list[dict]:
+    """Precios por hora local del día `date`. Son 24, salvo el día del cambio de hora:
+    23 en marzo (no existen las 2) y en octubre las 2 se repiten y se queda la primera."""
     try:
         values = data["indicator"]["values"]
     except (KeyError, TypeError):
@@ -106,6 +108,7 @@ def _parse_esios_response(data: dict) -> list[dict]:
         return []
 
     prices = []
+    seen: set[int] = set()
     for v in values:
         try:
             # geo_id 8741 = Península; ignorar Canarias (8742), Baleares (8743), Ceuta (8744), Melilla (8745)
@@ -124,6 +127,9 @@ def _parse_esios_response(data: dict) -> list[dict]:
                 dt_local = datetime.fromisoformat(v["datetime"]).astimezone(MADRID_TZ)
                 hour_num = dt_local.hour
 
+            if dt_local.strftime("%Y-%m-%d") != date or hour_num in seen:
+                continue
+            seen.add(hour_num)
             prices.append({
                 "hour": hour_num,
                 "price_kwh": price_kwh,
