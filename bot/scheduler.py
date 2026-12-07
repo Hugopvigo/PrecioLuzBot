@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from datetime import datetime, timedelta
@@ -12,6 +13,8 @@ from bot.rich import is_blocked_response, send_rich_message, send_photo
 from bot.chart import generate_price_chart
 
 logger = logging.getLogger("bot.scheduler")
+# Pausa entre envíos: Telegram limita a ~30 mensajes por segundo.
+SEND_PAUSE_S = 0.1
 
 MADRID_TZ = timezone("Europe/Madrid")
 
@@ -75,6 +78,7 @@ async def _notify_job(app, attempt: int = 1):
                 logger.warning("Message send failed for %s (transient)", chat_id)
         except Exception:
             logger.exception("Failed to send to %s", chat_id)
+        await asyncio.sleep(SEND_PAUSE_S)
 
 
 async def _get_yesterday_avg(date_str: str) -> float | None:
@@ -112,12 +116,12 @@ async def _handle_no_prices(app, attempt: int):
 
 
 async def _broadcast(app, markdown: str):
-    try:
-        subscribers = await get_all_subscribers()
-        for chat_id, _ in subscribers:
+    for chat_id, _ in await get_all_subscribers():
+        try:
             await send_rich_message(chat_id, markdown)
-    except Exception:
-        logger.exception("Failed to broadcast message")
+        except Exception:
+            logger.exception("Failed to broadcast to %s", chat_id)
+        await asyncio.sleep(SEND_PAUSE_S)
 
 
 def _schedule_retry(app, attempt: int, minutes: int):
